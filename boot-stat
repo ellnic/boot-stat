@@ -1,0 +1,869 @@
+#!/usr/bin/env bash
+# boot-stat - Debian/Ubuntu systemd boot diagnostic tool (read-only)
+# v1.0.1-alpha
+set -euo pipefail
+
+APP="boot-stat"
+VERSION="1.0.3-alpha"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+is_tty() { [[ -t 1 ]]; }
+die() { printf "%s: %s\n" "$APP" "$*" >&2; exit 1; }
+hr() { printf '%*s\n' "${COLUMNS:-80}" '' | tr ' ' '-'; }
+trim() { sed -e 's/^[[:space:]]\+//' -e 's/[[:space:]]\+$//'; }
+now_iso() { date -Is 2>/dev/null || date; }
+
+safe_cat_cmd() { "$@" 2>/dev/null || echo "(unavailable)"; }
+
+# --- timing helpers (boot-scoped) ---
+mgr_prop() {
+  local prop="$1" out rc
+  set +e
+  out="$(systemctl show --no-pager -p "$prop" --value 2>/dev/null)"
+  rc=$?
+  set -e
+  [[ $rc -ne 0 ]] && return 1
+  [[ -z "$out" || "$out" == "0" ]] && return 1
+  printf '%s' "$out"
+  return 0
+}
+
+boot_finish_us() {
+  # Prefer FinishTimestampMonotonic (when systemd finished booting),
+  # else fall back to UserspaceTimestampMonotonic.
+  local v
+  v="$(mgr_prop FinishTimestampMonotonic 2>/dev/null)" && { printf '%s' "$v"; return 0; }
+  v="$(mgr_prop UserspaceTimestampMonotonic 2>/dev/null)" && { printf '%s' "$v"; return 0; }
+  return 1
+}
+
+unit_active_enter_us() {
+  local unit="$1" out rc
+  set +e
+  out="$(systemctl show --no-pager -p ActiveEnterTimestampMonotonic --value "$unit" 2>/dev/null)"
+  rc=$?
+  set -e
+  [[ $rc -ne 0 || -z "$out" || "$out" == "0" ]] && return 1
+  printf '%s' "$out"
+  return 0
+}
+
+MODE="auto"
+EXPORT_PATH=""
+FULL=0
+JSON=0
+
+usage() {
+  cat <<EOF
+$APP $VERSION
+
+Usage:
+  $APP               # auto: whiptail TUI when available, otherwise CLI
+  $APP --cli         # force CLI mode
+  $APP --tui         # force whiptail TUI mode
+  $APP --export PATH # write full report to PATH
+  $APP --full        # include more detail in report
+  $APP --help        # show help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cli) MODE="cli"; shift ;;
+    --tui) MODE="tui"; shift ;;
+    --export) EXPORT_PATH="${2:-}"; shift 2 ;;
+    --full) FULL=1; shift ;;
+    --json) JSON=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "Unknown argument: $1 (use --help)" ;;
+  esac
+done
+
+[[ "$JSON" -eq 1 ]] && die "--json is reserved for a future version (not implemented in v1)"
+have systemd-analyze || die "systemd-analyze not found. This tool requires systemd."
+
+get_time_line() { safe_cat_cmd systemd-analyze time | head -n 1; }
+get_blame() { local n="${1:-15}"; safe_cat_cmd systemd-analyze blame | head -n "$n"; }
+
+# Convert a systemd-analyze blame duration (e.g. "1min 2.345s", "8h 23min 167ms", "6d 20h 58min 6.615s")
+# into seconds (floating). Prints empty string if it can't parse.
+duration_to_seconds() {
+  local line="$1"
+  [[ -z "$line" ]] && return 0
+
+  # Strip unit name (last field), leaving only the duration tokens.
+  # Then sum tokens.
+  awk '
+    BEGIN { total=0 }
+    {
+      # All fields except last are duration components.
+      for (i=1; i<NF; i++) {
+        t=$i
+        if (t ~ /^[0-9]+d$/)      { sub(/d$/,"",t); total += t*86400; continue }
+        if (t ~ /^[0-9]+h$/)      { sub(/h$/,"",t); total += t*3600;  continue }
+        if (t ~ /^[0-9]+min$/)    { sub(/min$/,"",t); total += t*60;  continue }
+        if (t ~ /^[0-9.]+s$/)     { sub(/s$/,"",t); total += t+0;     continue }
+        if (t ~ /^[0-9]+ms$/)     { sub(/ms$/,"",t); total += (t/1000); continue }
+        if (t ~ /^[0-9]+us$/)     { sub(/us$/,"",t); total += (t/1000000); continue }
+      }
+    }
+    END { if (total>0) printf "%.6f", total; else print "" }
+  ' <<<"$line"
+}
+
+os_boot_seconds_from_time_kv() {
+  local kv="$1"
+  [[ -z "$kv" || "$kv" == "(unavailable)" ]] && { echo ""; return 0; }
+  local kr us
+  kr="$(echo "$kv" | sed -nE 's/.*kr=([^;]*).*/\1/p')"
+  us="$(echo "$kv" | sed -nE 's/.*us=([^;]*).*/\1/p')"
+  [[ -z "${kr:-}" || -z "${us:-}" ]] && { echo ""; return 0; }
+  awk -v a="$kr" -v b="$us" 'BEGIN{printf "%.6f", (a+0)+(b+0)}'
+}
+
+pretty_seconds() {
+  local s="${1:-}"
+  [[ -z "$s" ]] && { echo ""; return 0; }
+  awk -v t="$s" 'BEGIN{
+    t+=0
+    if (t < 60) { printf "%.3fs", t; exit }
+    m=int(t/60); rem=t-(m*60)
+    if (m < 60) { printf "%dmin %.3fs", m, rem; exit }
+    h=int(m/60); mrem=m-(h*60)
+    if (h < 24) { printf "%dh %dmin %.3fs", h, mrem, rem; exit }
+    d=int(h/24); hrem=h-(d*24)
+    printf "%dd %dh %dmin %.3fs", d, hrem, mrem, rem
+  }'
+}
+
+boot_milestones_text() {
+  # Report when the system reached its default target (often multi-user.target or graphical.target),
+  # and whether graphical.target was reached during the boot window.
+  local fudge_s="2.0"
+
+  local def_target finish_us finish_s
+  def_target="$(safe_cat_cmd systemctl get-default | head -n 1 | trim)"
+  [[ -z "$def_target" || "$def_target" == "(unavailable)" ]] && def_target="default.target"
+
+  finish_us="$(boot_finish_us 2>/dev/null || true)"
+  if [[ -n "$finish_us" ]]; then
+    finish_s="$(awk -v u="$finish_us" 'BEGIN{ printf "%.6f", (u/1000000) }')"
+    echo "- Default target: $def_target"
+    echo "- Reached default target at: $(pretty_seconds "$finish_s") (from kernel start)"
+  else
+    echo "- Default target: $def_target"
+    echo "- Reached default target at: (unavailable)"
+    return 0
+  fi
+
+  local finish_cut_us
+  finish_cut_us="$(awk -v f="$finish_us" -v fudge="$fudge_s" 'BEGIN{ printf "%.0f", (f + (fudge*1000000)) }')"
+
+  local g_us g_s
+  g_us="$(unit_active_enter_us graphical.target 2>/dev/null || true)"
+  if [[ -z "$g_us" ]]; then
+    echo "- graphical.target: not reached (or not applicable on this system)"
+    return 0
+  fi
+
+  g_s="$(awk -v u="$g_us" 'BEGIN{ printf "%.6f", (u/1000000) }')"
+  if [[ "$g_us" -le "$finish_cut_us" ]]; then
+    echo "- graphical.target: reached at $(pretty_seconds "$g_s") (during boot)"
+  else
+    echo "- graphical.target: reached at $(pretty_seconds "$g_s") (later, not part of boot)"
+  fi
+}
+
+
+# "Slowest units" should reflect things that actually impact OS boot.
+# We exclude device units (especially snap loop devices) and drop entries whose start time exceeds OS boot time.
+get_blame_filtered() {
+  local n="${1:-15}"
+  local os_boot_s="${2:-}"
+  local fudge_s="2.0"
+
+  local finish_us=""
+  finish_us="$(boot_finish_us 2>/dev/null || true)"
+
+  # If we can't get a finish timestamp, fall back to prior "duration <= os boot" heuristic.
+  if [[ -z "$finish_us" ]]; then
+    local maxs=""
+    if [[ -n "$os_boot_s" ]]; then maxs="$os_boot_s"; fi
+
+    safe_cat_cmd systemd-analyze blame \
+      | awk -v maxs="${maxs:-}" -v fudge="$fudge_s" '
+        function tosec(tok,   t){
+          t=tok
+          if (t ~ /^[0-9]+d$/)      { sub(/d$/,"",t); return t*86400 }
+          if (t ~ /^[0-9]+h$/)      { sub(/h$/,"",t); return t*3600 }
+          if (t ~ /^[0-9]+min$/)    { sub(/min$/,"",t); return t*60 }
+          if (t ~ /^[0-9.]+s$/)     { sub(/s$/,"",t); return t+0 }
+          if (t ~ /^[0-9]+ms$/)     { sub(/ms$/,"",t); return (t/1000) }
+          if (t ~ /^[0-9]+us$/)     { sub(/us$/,"",t); return (t/1000000) }
+          return 0
+        }
+        {
+          unit=$NF
+          # Only things relevant to boot analysis.
+          if (unit ~ /\.device$/) next
+          if (unit ~ /\.target$/) next
+          if (unit ~ /\.slice$/) next
+
+          # If we know OS boot time, discard absurdly long entries.
+          if (maxs != "") {
+            total=0
+            for (i=1; i<NF; i++) total += tosec($i)
+            if (total > (maxs + fudge)) next
+          }
+          print
+        }' \
+      | head -n "$n"
+    return 0
+  fi
+
+  # Boot-scoped mode:
+  # - Take the top blame entries
+  # - Keep only units that actually became active during the boot window
+  # - Exclude .device/.target/.slice noise
+  local finish_cut_us
+  finish_cut_us="$(awk -v f="$finish_us" -v fudge="$fudge_s" 'BEGIN{ printf "%.0f", (f + (fudge*1000000)) }')"
+
+  safe_cat_cmd systemd-analyze blame \
+    | awk '{
+        unit=$NF
+        if (unit ~ /\.device$/) next
+        if (unit ~ /\.target$/) next
+        if (unit ~ /\.slice$/) next
+        print
+      }' \
+    | while IFS= read -r line; do
+        local unit
+        unit="$(awk '{print $NF}' <<<"$line")"
+        [[ -z "$unit" ]] && continue
+
+        local enter
+        enter="$(unit_active_enter_us "$unit" 2>/dev/null || true)"
+        [[ -z "$enter" ]] && continue
+
+        # Only include if it started during boot (or very shortly after).
+        if [[ "$enter" -le "$finish_cut_us" ]]; then
+          echo "$line"
+        fi
+      done \
+    | head -n "$n"
+}
+
+get_last_boot_time() {
+  # Prefer "uptime -s" (clean ISO), fall back to who -b.
+  if have uptime; then
+    uptime -s 2>/dev/null && return 0
+  fi
+  who -b 2>/dev/null | sed -E 's/^.*system boot[[:space:]]+//'
+}
+get_critical_chain() {
+  local raw finish_us finish_cut_us
+  raw="$(safe_cat_cmd systemd-analyze critical-chain)"
+  [[ -z "$raw" || "$raw" == "(unavailable)" ]] && { echo "$raw"; return 0; }
+
+  finish_us="$(boot_finish_us 2>/dev/null || true)"
+  if [[ -n "$finish_us" ]]; then
+    finish_cut_us="$finish_us"
+  fi
+
+  echo "$raw" | while IFS= read -r line; do
+    # Extract unit (last token)
+    local unit
+    unit="$(awk '{print $NF}' <<<"$line")"
+    [[ -z "$unit" ]] && { echo "$line"; continue; }
+
+    # Only show meaningful boot blockers (services/mounts), not targets/devices.
+    if [[ "$unit" =~ \.device$ || "$unit" =~ \.target$ || "$unit" =~ \.slice$ ]]; then
+      continue
+    fi
+
+    # If we can, only show items that actually became active during boot.
+    if [[ -n "$finish_cut_us" ]]; then
+      local enter
+      enter="$(unit_active_enter_us "$unit" 2>/dev/null || true)"
+      [[ -z "$enter" ]] && continue
+      [[ "$enter" -gt "$finish_cut_us" ]] && continue
+    fi
+
+    echo "$line"
+  done
+}
+get_unit_show() { local unit="$1"; safe_cat_cmd systemctl show "$unit" -p Id -p Description -p After -p Requires -p Wants -p Type -p ExecStart -p ActiveState -p SubState -p FragmentPath; }
+halts_boot() {
+  # Returns 0 (true) if unit appears in systemd critical chain output, else 1.
+  local unit="$1" chain_txt="$2"
+  [[ -z "$unit" || -z "$chain_txt" || "$chain_txt" == "(unavailable)" ]] && return 1
+  grep -Fq "$unit" <<<"$chain_txt"
+}
+
+unit_details_text() {
+  local unit="$1" dur_str="$2" secs="$3" chain_txt="$4"
+  local halts="NO"
+  if halts_boot "$unit" "$chain_txt"; then halts="YES"; fi
+
+  echo "$APP - Unit details"
+  hr
+  echo "Unit: $unit"
+  [[ -n "${dur_str:-}" ]] && echo "Blame time: ${dur_str} (${secs:-?}s)"
+  echo "Halts boot: $halts"
+  echo
+  echo "What this means"
+  hr
+  echo "- 'Blame time' comes from: systemd-analyze blame"
+  echo "- It does NOT always block reaching default.target/login."
+  echo "- 'Halts boot: YES' means it appears in: systemd-analyze critical-chain (boot-critical path)."
+  echo
+  echo "Unit properties"
+  hr
+  get_unit_show "$unit"
+  echo
+  echo "Status summary"
+  hr
+  echo "is-enabled: $(safe_cat_cmd systemctl is-enabled "$unit" | head -n 1)"
+  echo "is-active : $(safe_cat_cmd systemctl is-active "$unit" | head -n 1)"
+}
+
+parse_time_line() {
+  local line="$1"
+  local fw ld kr us total
+  fw="$(echo "$line" | sed -nE 's/.* ([0-9.]+)s \\(firmware\\).*/\\1/p')"
+  ld="$(echo "$line" | sed -nE 's/.* \\+ ([0-9.]+)s \\(loader\\).*/\\1/p')"
+  kr="$(echo "$line" | sed -nE 's/.* \\+ ([0-9.]+)s \\(kernel\\).*/\\1/p')"
+  us="$(echo "$line" | sed -nE 's/.* \\+ ([0-9.]+)s \\(userspace\\).*/\\1/p')"
+  total="$(echo "$line" | sed -nE 's/.*= ([0-9.]+)s.*/\\1/p')"
+  echo "fw=${fw:-};ld=${ld:-};kr=${kr:-};us=${us:-};total=${total:-}"
+}
+
+os_boot_line_from_time_kv() {
+  local kv="$1"
+  [[ -z "$kv" || "$kv" == "(unavailable)" ]] && { echo "(unavailable)"; return 0; }
+
+  local kr us
+  kr="$(echo "$kv" | sed -nE 's/.*kr=([^;]*).*/\1/p')"
+  us="$(echo "$kv" | sed -nE 's/.*us=([^;]*).*/\1/p')"
+
+  # If parsing failed, don't guess.
+  [[ -z "${kr:-}" || -z "${us:-}" ]] && { echo "(unavailable)"; return 0; }
+
+  local os_total
+  os_total="$(awk -v a="$kr" -v b="$us" 'BEGIN{printf "%.3f", (a+0)+(b+0)}')"
+  echo "OS boot (kernel+userspace): ${os_total}s (firmware/bootloader excluded)"
+}
+
+
+parse_blame_line() {
+  # Input: full line from `systemd-analyze blame`, e.g. "15min 32.581s fstrim.service"
+  # Output (pipe-delimited): "<seconds>|<unit>|<duration_string>"
+  local line unit dur_str secs
+  line="$(echo "$1" | trim)"
+  [[ -z "$line" ]] && return 1
+
+  unit="$(awk '{print $NF}' <<<"$line")"
+  dur_str="$(awk '{$NF=""; sub(/[[:space:]]+$/,""); print}' <<<"$line")"
+  secs="$(duration_to_seconds "$line")"
+
+  echo "${secs:-}|${unit:-}|${dur_str:-}"
+}
+
+detect_signatures() {
+  local blame_txt="$1"
+  _sig() {
+    local label="$1" pattern="$2" hint="$3" line dur unit
+    line="$(echo "$blame_txt" | grep -E "$pattern" | head -n 1 || true)"
+    [[ -z "$line" ]] && return 0
+    IFS="|" read -r dur_s unit dur_str < <(parse_blame_line "$line" || true)
+    dur="${dur_str:-}"
+    [[ -z "${unit:-}" || -z "${dur:-}" ]] && return 0
+    printf "SIG|%s|%s|%s|%s\n" "$label" "$unit" "$dur" "$hint"
+  }
+  _sig "network-online wait" '(NetworkManager-wait-online\\.service|systemd-networkd-wait-online\\.service|network-online\\.target)' \
+       "Boot can pause while waiting for networking to be online."
+  _sig "filesystem check" '(systemd-fsck@|systemd-fsck\\.service|fsck\\.service)' \
+       "Filesystem checks can extend boot time."
+  _sig "dkms rebuild" '(dkms\\.service|dkms_autoinstaller\\.service)' \
+       "DKMS module builds during boot can add time."
+  _sig "cryptsetup" '(systemd-cryptsetup@|cryptsetup\\.service)' \
+       "Disk decryption/unlock steps can add time."
+  _sig "ZFS import" '(zfs-import-cache\\.service|zfs-import-scan\\.service|zfs-mount\\.service|zfs\\.service)' \
+       "ZFS pool import/mount can delay userspace."
+}
+
+no_problems_detected_section() {
+  local os_boot_s="$1" blame_txt="$2" chain_txt="$3" sig_txt="$4"
+  local top_line top_secs top_unit top_durstr halts="NO"
+  top_line="$(echo "$blame_txt" | head -n 1 || true)"
+  [[ -z "$top_line" ]] && return 0
+  IFS="|" read -r top_secs top_unit top_durstr < <(parse_blame_line "$top_line" || true)
+  [[ -z "${top_unit:-}" ]] && return 0
+  if halts_boot "$top_unit" "$chain_txt"; then halts="YES"; fi
+
+  # Heuristic: if OS boot is short and the slowest boot-scoped unit is modest, call it 'no obvious problems'.
+  local os_ok=0 slow_ok=0 sig_ok=0
+  if [[ -n "${os_boot_s:-}" ]]; then
+    awk -v a="$os_boot_s" 'BEGIN{exit !(a+0<=60)}' && os_ok=1 || os_ok=0
+  else
+    os_ok=1
+  fi
+  if [[ -n "${top_secs:-}" ]]; then
+    awk -v a="$top_secs" 'BEGIN{exit !(a+0<10)}' && slow_ok=1 || slow_ok=0
+  else
+    slow_ok=1
+  fi
+  [[ -z "$sig_txt" ]] && sig_ok=1 || sig_ok=0
+
+  if [[ $os_ok -eq 1 && $slow_ok -eq 1 && $sig_ok -eq 1 && "$halts" == "NO" ]]; then
+    echo "No obvious boot problems detected"; hr
+    echo "- Your OS boot (kernel+userspace) looks healthy, and no common boot-stall signatures were found."
+    echo "- The slowest unit listed (${top_durstr} ${top_unit}) does not appear in the boot-critical chain."
+    echo "  That usually means it did not delay reaching your login/default target (it likely ran in parallel)."
+    echo "- If you still feel boot is slow, focus on units that show 'Halts boot: YES' in the Investigate menu."
+    echo
+  fi
+}
+
+actionable_suggestions() {
+  # Provide next-step guidance without changing the system.
+  # Inputs are already boot-scoped by earlier filtering.
+  local os_boot_s="$1" blame_txt="$2" chain_txt="$3" sig_txt="$4"
+
+  local suggestions=0
+  echo "Actionable suggestions"; hr
+
+  # 1) Signature-based hints (only when they actually appear).
+  if [[ -n "$sig_txt" ]]; then
+    echo "$sig_txt" | while IFS='|' read -r _ label unit dur hint; do
+      # Mark whether this unit appears to halt boot.
+      local halts="NO"
+      if halts_boot "$unit" "$chain_txt"; then halts="YES"; fi
+
+      echo "- $label: $unit"
+      echo "  Halts boot: $halts"
+      echo "  Note: $hint"
+
+      case "$unit" in
+        *wait-online*.service|systemd-networkd-wait-online.service|NetworkManager-wait-online.service|network-online.target)
+          echo "  Suggestion: If you don't need the network before login/services, consider disabling the wait-online service"
+          echo "  (or lowering its timeout) so boot isn't held waiting for connectivity."
+          ;;
+        systemd-fsck@*|systemd-fsck.service|fsck.service)
+          echo "  Suggestion: If this happens often, check disk SMART health and filesystem integrity."
+          ;;
+        dkms.service|dkms_autoinstaller.service)
+          echo "  Suggestion: DKMS rebuilds usually follow kernel/driver updates. If it repeats, check DKMS status and build logs."
+          ;;
+        systemd-cryptsetup@*|cryptsetup.service)
+          echo "  Suggestion: If unlock is slow, check storage performance and crypto prompts. Some delays are expected on cold boots."
+          ;;
+        zfs-import-cache.service|zfs-import-scan.service|zfs-mount.service|zfs.service)
+          echo "  Suggestion: If ZFS import is slow, check pool health and import strategy (cachefile vs scan)."
+          ;;
+      esac
+      echo
+    done
+    suggestions=1
+  fi
+
+  # 2) Slowest unit guidance (common confusion: slow != blocking).
+  local top_line top_secs top_unit top_durstr
+  top_line="$(echo "$blame_txt" | head -n 1 || true)"
+  if [[ -n "$top_line" ]]; then
+    IFS="|" read -r top_secs top_unit top_durstr < <(parse_blame_line "$top_line" || true)
+    if [[ -n "${top_unit:-}" ]]; then
+      local halts="NO"
+      if halts_boot "$top_unit" "$chain_txt"; then halts="YES"; fi
+
+      # Special-case fstrim: often harmless and better as a timer.
+      if [[ "$top_unit" == "fstrim.service" ]]; then
+        echo "- fstrim.service is the slowest unit in this boot window ($top_durstr)."
+        echo "  Halts boot: $halts"
+        echo "  Suggestion: If you don't want TRIM during boot, run it via the weekly fstrim.timer instead."
+        echo
+        suggestions=1
+      fi
+
+      # If nothing suggests action, say so.
+      if [[ "$suggestions" -eq 0 ]]; then
+        echo "- No specific action suggested."
+        echo "  Tip: Focus on units marked 'Halts boot: YES' in the Investigate menu."
+        echo
+      fi
+    fi
+  else
+    echo "- No specific action suggested."
+    echo
+  fi
+}
+
+interpret() {
+  local time_line="$1" time_kv="$2" blame_txt="$3" sig_txt="$4" chain_txt="$5"
+  echo "Summary / Interpretation"; hr
+  local os_line; os_line="$(os_boot_line_from_time_kv "$time_kv")"
+  local os_boot_s; os_boot_s="$(os_boot_seconds_from_time_kv "$time_kv")"
+  [[ "$os_line" == "(unavailable)" ]] && echo "- Boot timing overview unavailable." || echo "- $os_line"
+  echo
+  echo "- Boot milestones (targets reached):"
+  boot_milestones_text | sed 's/^/  /'
+  echo
+
+
+  # If everything looks healthy, say so (and explain why).
+  no_problems_detected_section "$os_boot_s" "$blame_txt" "$chain_txt" "$sig_txt"
+  local top_line top_dur top_unit
+  top_line="$(echo "$blame_txt" | head -n 1 || true)"
+  if [[ -n "$top_line" ]]; then
+    IFS="|" read -r top_secs top_unit top_durstr < <(parse_blame_line "$top_line" || true)
+    [[ -n "${top_unit:-}" ]] && echo "- Slowest unit: ${top_durstr} ${top_unit}"
+    echo
+  fi
+  if [[ -n "$sig_txt" ]]; then
+    echo "- Detected patterns:"
+    echo "$sig_txt" | while IFS='|' read -r _ label unit dur hint; do
+      echo "  * $label: $unit (${dur}s)"
+      echo "    $hint"
+    done
+  else
+    echo "- No common stall signatures detected."
+  fi
+  echo
+  actionable_suggestions "$os_boot_s" "$blame_txt" "$chain_txt" "$sig_txt"
+
+}
+
+generate_report() {
+  local host kernel boot_id
+  host="$(hostname 2>/dev/null || echo "(unknown)")"
+  kernel="$(uname -r 2>/dev/null || echo "(unknown)")"
+  boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo "(unknown)")"
+
+  local last_boot
+  last_boot="$(get_last_boot_time 2>/dev/null || true)"
+
+  local time_line time_kv blame_top chain sigs
+  time_line="$(get_time_line)"
+  time_kv="$(parse_time_line "$time_line")"
+  local os_line
+  os_line="$(os_boot_line_from_time_kv "$time_kv")"
+  local os_boot_s
+  os_boot_s="$(os_boot_seconds_from_time_kv "$time_kv")"
+  blame_top="$(get_blame_filtered 15 "$os_boot_s")"
+  chain="$(get_critical_chain)"
+  sigs="$(detect_signatures "$blame_top")"
+
+  echo "$APP report (v$VERSION)"
+  echo "Generated: $(now_iso)"
+  echo "Host: $host"
+  echo "Kernel: $kernel"
+  echo "Boot ID: $boot_id"
+  [[ -n "${last_boot:-}" ]] && echo "Last boot: $last_boot"
+  echo
+  echo "Boot timing overview (OS only)"; hr; echo "$os_line"; echo
+echo "Boot milestones (targets reached)"; hr; boot_milestones_text; echo
+  echo "Slowest units (top 15)"; hr; echo "$blame_top"; echo
+  
+echo "Legend"; hr
+echo "- 'Slowest units' comes from: systemd-analyze blame"
+echo "  It shows unit start times, but many units run in parallel."
+echo "- Only units in the 'Critical chain' necessarily delay reaching default.target/login."
+echo "- This tool reports OS boot (kernel+userspace) only. Firmware/bootloader are excluded."
+echo
+  echo "Boot-critical chain (services/mounts only)"; hr; echo "$chain"; echo
+  interpret "$time_line" "$time_kv" "$blame_top" "$sigs" "$chain"
+}
+
+export_report() {
+  local path="$1"
+  [[ -z "$path" ]] && { echo "ERROR: Export path is empty" >&2; return 2; }
+  local dir; dir="$(dirname -- "$path")"
+  [[ -d "$dir" ]] || { echo "ERROR: Export directory does not exist: $dir" >&2; return 3; }
+  if ! generate_report > "$path"; then
+    echo "ERROR: Failed to write report to: $path" >&2
+    return 4
+  fi
+}
+
+tui_slow_units() {
+  have whiptail || die "whiptail not found. Install it or use --cli."
+
+  local time_line time_kv os_boot_s blame_top chain
+  time_line="$(get_time_line)"
+  time_kv="$(parse_time_line "$time_line")"
+  os_boot_s="$(os_boot_seconds_from_time_kv "$time_kv")"
+  blame_top="$(get_blame_filtered 25 "$os_boot_s")"
+  chain="$(get_critical_chain)"
+
+  if [[ -z "$blame_top" || "$blame_top" == "(unavailable)" ]]; then
+    set +e
+    whiptail --title "$APP" --msgbox "No blame data available." 10 70
+    set -e
+    return 0
+  fi
+
+  while true; do
+    local menu_items=()
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      local secs unit dur_str halts_flag
+      IFS="|" read -r secs unit dur_str < <(parse_blame_line "$line" || true)
+      [[ -z "${unit:-}" ]] && continue
+      halts_flag="no"
+      if halts_boot "$unit" "$chain"; then halts_flag="YES"; fi
+      menu_items+=("$unit" "${dur_str}  | halts boot: ${halts_flag}")
+    done <<<"$blame_top"
+
+    local choice rc
+    set +e
+    choice="$(whiptail --title "$APP" --menu "Select a unit for more info.
+
+Legend:
+- Halts boot: YES = appears in boot-critical chain (critical-chain) during the boot window.
+- Halts boot: no  = typically parallel or on-demand.
+
+Note: List is filtered to units that actually started during boot." 22 96 12 "${menu_items[@]}" 3>&1 1>&2 2>&3)"
+    rc=$?
+    set -e
+    [[ $rc -ne 0 ]] && return 0
+
+    local tmp rc2
+    set +e
+    tmp="$(mktemp /tmp/boot-stat.unit.XXXXXX.txt)"
+    rc2=$?
+    set -e
+    if [[ $rc2 -ne 0 || -z "${tmp:-}" ]]; then
+      set +e
+      whiptail --title "$APP" --msgbox "Could not create a temporary file in /tmp." 10 70
+      set -e
+      continue
+    fi
+
+    local found_line secs unit dur_str
+    found_line="$(grep -F " $choice" <<<"$blame_top" | head -n 1 || true)"
+    IFS="|" read -r secs unit dur_str < <(parse_blame_line "$found_line" || true)
+
+    set +e
+    unit_details_text "$choice" "$dur_str" "$secs" "$chain" > "$tmp"
+    rc2=$?
+    set -e
+    if [[ $rc2 -ne 0 ]]; then
+      rm -f "$tmp" >/dev/null 2>&1 || true
+      set +e
+      whiptail --title "$APP" --msgbox "Failed to generate unit details." 10 70
+      set -e
+      continue
+    fi
+
+    set +e
+    whiptail --title "$APP - $choice" --scrolltext --textbox "$tmp" 28 96
+    set -e
+    rm -f "$tmp" >/dev/null 2>&1 || true
+  done
+}
+
+
+tui_install_path() {
+  local target_dir="${HOME}/.local/bin"
+  local target_path="${target_dir}/${APP}"
+
+  local msg
+  msg="This will install a copy of ${APP} into:
+
+  ${target_path}
+
+It does NOT require sudo.
+
+It can also add ${target_dir} to PATH by editing one of:
+- ~/.bashrc
+- ~/.zshrc
+
+Defaults are NO (safer)."
+
+  if ! wp_yesno "$msg" 18 76 "Install to PATH"; then
+    return 0
+  fi
+
+  mkdir -p "$target_dir" 2>/dev/null || true
+
+  # Copy the currently-running script, if possible.
+  local src="${0}"
+  if [[ ! -f "$src" ]]; then
+    wp_msgbox "Install" "Could not find the running script path ($src).
+
+Tip: run it as a file, not via stdin." 12 76
+    return 0
+  fi
+
+  set +e
+  cp -f "$src" "$target_path"
+  local rc=$?
+  set -e
+  if [[ $rc -ne 0 ]]; then
+    wp_msgbox "Install" "Install failed copying to:
+
+  $target_path" 12 76
+    return 0
+  fi
+
+  chmod +x "$target_path" 2>/dev/null || true
+
+  # Optional PATH add.
+  local shell_rc=""
+  if [[ -n "${ZSH_VERSION:-}" ]]; then
+    shell_rc="${HOME}/.zshrc"
+  else
+    shell_rc="${HOME}/.bashrc"
+  fi
+
+  if wp_yesno "Installed.
+
+Do you want to add ${target_dir} to PATH in:
+
+  ${shell_rc}
+
+(If it's already present, this will not duplicate it.)" 16 76 "Add to PATH"; then
+    if ! grep -Fq "$target_dir" "$shell_rc" 2>/dev/null; then
+      {
+        echo
+        echo "# Added by ${APP}"
+        echo "export PATH=\"${target_dir}:\$PATH\""
+      } >>"$shell_rc"
+    fi
+    wp_msgbox "Install" "Done.
+
+Open a new terminal, or run:
+
+  source \"$shell_rc\"" 14 76
+  else
+    wp_msgbox "Install" "Done.
+
+Tip: ensure ${target_dir} is on PATH to run '${APP}' directly." 12 76
+  fi
+}
+
+
+tui_main() {
+  have whiptail || die "whiptail not found. Install it or use --cli."
+
+  while true; do
+    local choice rc
+
+    # Under 'set -e', whiptail returning non-zero (Esc/Cancel) can hard-exit the script.
+    # So we temporarily relax error-exit around all whiptail calls and treat Esc as "go back".
+    set +e
+    choice="$(whiptail --title "$APP" --menu "Select an action
+
+Note: Report generation may take a while.
+Note: This tool analyses Linux/systemd OS boot only (kernel+userspace).
+BIOS/UEFI/bootloader are not parsed." 20 92 12 "1" "View report (on screen)" "2" "Export report (to .txt)" "3" "Investigate slow units (more info)" "4" "Install / PATH helper" "5" "Help / Notes" "6" "Exit" 3>&1 1>&2 2>&3)"
+    rc=$?
+    set -e
+
+    [[ $rc -ne 0 ]] && return 0
+
+    case "$choice" in
+      1)
+        local tmp rc
+
+        # mktemp can fail (no space/perms). Under strict mode that would exit the whole script,
+        # so guard it and show a friendly message instead.
+        set +e
+        tmp="$(mktemp /tmp/boot-stat.XXXXXX.txt)"
+        rc=$?
+        set -e
+        if [[ $rc -ne 0 || -z "${tmp:-}" ]]; then
+          set +e
+          whiptail --title "$APP" --msgbox "Could not create a temporary file in /tmp.\n\nTip: check free space and permissions for /tmp." 12 76
+          set -e
+          continue
+        fi
+
+        set +e
+        generate_report > "$tmp"
+        rc=$?
+        set -e
+        if [[ $rc -ne 0 ]]; then
+          set +e
+          whiptail --title "$APP" --msgbox "Report generation failed.\n\nTip: try running in CLI mode:\n\n  $APP --cli" 12 76
+          set -e
+          rm -f "$tmp" >/dev/null 2>&1 || true
+          continue
+        fi
+
+        set +e
+        whiptail --title "$APP report" --scrolltext --textbox "$tmp" 28 96
+        set -e
+
+        rm -f "$tmp" >/dev/null 2>&1 || true
+        ;;
+      2)
+        local path
+        set +e
+        path="$(whiptail --title "$APP export" --inputbox "Enter export path:" 10 76 "${HOME}/boot-stat-report.txt" 3>&1 1>&2 2>&3)"
+        rc=$?
+        set -e
+        [[ $rc -ne 0 ]] && continue
+
+        set +e
+        export_report "$path"
+        rc=$?
+        set -e
+
+        if [[ $rc -eq 0 ]]; then
+          set +e
+          whiptail --msgbox "Exported to:
+$path" 10 76
+          set -e
+        else
+          set +e
+          whiptail --title "$APP export failed" --msgbox "Could not export report.
+
+$path
+
+Tip: create the directory first, or pick an existing path.
+
+Required util: dirname (coreutils)" 14 76
+          set -e
+        fi
+        ;;
+      3)
+        # Under set -e, a non-zero return from the submenu would abort the whole script.
+        # Always treat submenu exit/cancel as "go back".
+        tui_slow_units || true
+        ;;
+      4)
+        tui_install_path || true
+        ;;
+      5)
+        set +e
+        whiptail --msgbox "boot-stat is read-only.
+
+Notes:
+- This tool analyses Linux/systemd only (kernel+userspace). BIOS/UEFI/bootloader are excluded.
+- systemd-analyze blame shows start times but does NOT always mean a unit blocked boot.
+- Use Investigate slow units to see whether a unit is on the critical chain (halts boot).
+
+Use --cli for SSH." 17 76
+        set -e
+        ;;
+      6) return 0 ;;
+    esac
+  done
+}
+
+run_cli() {
+  if [[ -n "$EXPORT_PATH" ]]; then
+    export_report "$EXPORT_PATH" || exit $?
+    echo "Exported report to: $EXPORT_PATH"
+  else
+    generate_report
+  fi
+}
+
+case "$MODE" in
+  cli) run_cli ;;
+  tui) is_tty || die "TUI requested but stdout is not a TTY."; tui_main ;;
+  auto) if is_tty && have whiptail; then tui_main; else run_cli; fi ;;
+  *) die "Invalid MODE: $MODE" ;;
+esac
